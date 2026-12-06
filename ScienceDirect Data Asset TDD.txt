@@ -1,0 +1,140 @@
+# ScienceDirect Data Asset TDD
+
+**Status:** Draft
+
+## Ingestion Process
+
+The purpose of this pipeline is to bring ScienceDirect data from the Elsevier SFTP server into AWS S3. We will follow the existing Embase ingestion approach with the necessary changes specific to ScienceDirect.
+
+The ingestion process includes:
+
+- Check for newly available or previously unprocessed files at the source.
+- Download the source files from SFTP to the S3 transient bucket.
+- Prepare and move the files from the transient bucket to the raw bucket.
+- Perform file-level validation to ensure the data is loaded completely.
+- Maintain the ingestion status for subsequent pipeline runs.
+
+### Key Considerations
+
+- ScienceDirect data will be received as backfill, updates and deletes.
+- ScienceDirect contains full-text scientific publications, which is the main difference compared to Embase.
+- Existing Python components and the Airflow orchestration framework can be reused wherever applicable.
+- The pipeline should support both scheduled loads and manual reprocessing.
+- The original XML content should be preserved throughout the ingestion process.
+- The downstream components and the approach for providing data access to consumers are yet to be decided.
+
+### Baseline Update Plan
+
+When a new backfill is available on the SFTP server, the pipeline will identify and process it into a separate date-based folder in S3.
+
+If there are any changes to the source file structure or naming conventions, we will review the existing processing logic and make the necessary changes before loading the new backfill.
+
+The frequency of backfill delivery needs to be confirmed with Elsevier.
+
+## Raw Data
+
+This section covers the file ingestion, processing and storage approach for ScienceDirect data in AWS S3.
+
+### Lifecycle Management
+
+We plan to follow the existing S3 lifecycle management approach used for Embase to optimize storage costs.
+
+Files in the transient and raw buckets may be moved to lower-cost storage tiers after 15 days. The retention period needs to be confirmed based on ScienceDirect requirements.
+
+The folders containing pipeline execution metadata should be excluded from this policy.
+
+### Process
+
+**State Analysis**
+
+A JSON metadata file will be maintained in S3 to keep track of the last successfully processed backfill, updates and deletes.
+
+An ECS task will compare the previous ingestion status with the folders available on the SFTP server and identify the date range that needs to be processed.
+
+The identified date range will be passed to the subsequent tasks. We will also provide an option to process a specific date range manually whenever required.
+
+For the current scope, the proposed approach is to update the ingestion status after successful completion of raw data validation.
+
+**Download (SFTP → Transient)**
+
+An ECS task will establish a connection to the SFTP server and download the files based on the date range received from the State Analysis task.
+
+The downloaded files will be stored in the transient bucket in their original format, maintaining the source date and partition information.
+
+We will reuse the existing parallel download mechanism to improve performance, particularly when processing large backfill files.
+
+In case of reprocessing, the relevant target folders will be cleared before downloading the files again.
+
+The required SFTP credentials will be managed using the existing AWS Secrets Manager and SSM setup.
+
+**Format Transformation (Transient → Raw)**
+
+The files available in the transient bucket will be processed using an ECS task.
+
+Similar to Embase, the ZIP files will be decompressed, and the XML files within each ZIP will be combined into a single XML file. The resulting file will be compressed using GZIP and stored in the raw bucket.
+
+The original XML filename will be retained as part of the XML metadata.
+
+Deletion files will be moved to the raw bucket without changing their content.
+
+During reprocessing, the corresponding raw folders will be cleared before generating the files again.
+
+Only file-format changes will be performed at this stage. There will be no XML flattening or business-level data transformations.
+
+The existing XML concatenation logic will be validated against ScienceDirect sample files before reuse.
+
+### Storage Structure
+
+The S3 folder structure will be maintained separately for ScienceDirect, following the existing Elsevier storage conventions.
+
+| Data Type | Transient Layer | Raw Layer |
+|---|---|---|
+| Backfill | Original ZIP files | Compressed XML files (.xml.gz) |
+| Updates | Original ZIP files | Compressed XML files (.xml.gz) |
+| Deletes | Original deletion files | Same as source |
+| Metadata | Not applicable | Pipeline state JSON file |
+
+The files will be organized based on the source date and dataset partition. The exact S3 paths will be finalized during implementation.
+
+### Validation
+
+The following validations will be performed to ensure that the files are transferred and processed successfully.
+
+| Rule Name | Rule Details |
+|---|---|
+| Source validation | Check the availability of new files at the source. |
+| Download validation | Ensure all expected files are downloaded from SFTP to the transient bucket. |
+| File integrity | Verify file sizes or checksums wherever applicable. |
+| File count validation | Compare the number of ZIP files in transient with the corresponding compressed XML files in raw. |
+| Content validation | Ensure the original XML content is preserved during file processing. |
+| Delete file validation | Ensure all deletion files are available in the raw bucket without modification. |
+
+### Error Handling
+
+| Category | Details |
+|---|---|
+| Retry mechanism | Retry failed download operations three times with backoff, following the existing framework. |
+| Logging | Capture dataset name, file name, partition, file size, execution status, timestamps and error details in CloudWatch. |
+| No new data | Skip the ingestion activities when there are no new files to process. |
+| Source inactivity | A warning may be sent if no new data is available for more than seven days, subject to the delivery schedule. |
+| Failure recovery | Failed loads can be reprocessed without updating the ingestion status. |
+
+## Orchestration
+
+The pipeline will be managed through Airflow, with individual ECS tasks responsible for file ingestion and processing.
+
+The existing Embase DAG will be used as a reference to implement the ScienceDirect pipeline.
+
+The high-level execution flow will be:
+
+State Analysis → SFTP Download → Transient → Format Transformation → Raw → Validation → State Update
+
+The execution schedule and dataset-specific configurations will be finalized during implementation.
+
+## Downstream Components
+
+The downstream components for ScienceDirect and the mechanism through which consumers will access the data are currently under discussion.
+
+As ScienceDirect contains full-text publications, the downstream processing approach may differ from Embase.
+
+For now, the implementation is limited to loading data from SFTP to the transient and raw layers in S3. The remaining components will be designed and documented once the downstream approach is finalized.
